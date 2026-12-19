@@ -16,3 +16,4 @@ sentence-transformers>=2.2
 pymysql>=1.1
 sqlalchemy>=2.0
 python-dotenv>=1.0
+streamlit>=1.30
