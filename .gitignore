@@ -35,3 +35,12 @@ desktop.ini
 .idea/
 .vscode/
 *.swp
+
+# ── pytest cache ─────────────────────────────────────────────────────────────
+.pytest_cache/
+
+# ── Silver generated outputs and benchmark reference data ────────────────────
+data/silver/
+data/quarantine/
+data/reports/
+data/reference/

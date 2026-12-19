@@ -1,7 +1,8 @@
 # PolicyFlow – HCLTech Hackathon
 
 Insurance policy data standardisation pipeline with Bronze ingestion,
-schema mapping, anomaly detection, and optional AWS S3 archiving.
+schema mapping, a Silver cleaning/validation layer, anomaly detection, and
+optional AWS S3 archiving.
 
 ---
 
@@ -11,17 +12,38 @@ schema mapping, anomaly detection, and optional AWS S3 archiving.
 bronze.py               Bronze ingestion layer (ingest_csv)
 schema_mapping.py       Canonical schema mapping (map_schema)
 semantic_mapping.py     Optional AI column-name matching
+silver/                 Silver layer package
+  normalizer.py         Value normalization (normalize_dataframe)
+  validator.py          Config-driven business rules (validate_dataframe)
+  deduplicator.py       Business-key deduplication (deduplicate_dataframe)
+  quarantine.py         Invalid-record quarantine (build_quarantine)
+  pipeline.py            Orchestration (run_silver_pipeline)
 anomaly_detection.py    Premium anomaly detection (detect_anomalies)
 s3_adapter.py           AWS S3 upload adapter (upload_batch)
 config/
-  column_mapping.json   Canonical schema and alias definitions
+  column_mapping.json        Canonical schema and alias definitions
+  silver_normalization.json  Silver normalization settings
+  validation_rules.json     Silver business-rule configuration
+  deduplication.json         Silver business key and retention strategy
+docs/config/
+  validation_rules.md   Silver configuration reference
 data/
   input/                Original regional CSVs (git-ignored)
+  reference/            Benchmark Expected_Results.csv (git-ignored)
   bronze/               Local bronze archives (git-ignored)
   mapped/               Mapped output CSVs (git-ignored)
+  silver/               Valid Silver records CSV (git-ignored)
+  quarantine/           Consolidated rejected records CSV (git-ignored)
+  reports/              Duplicate audit, processing summary, reconciliation
+                        report (git-ignored)
 test_pipeline.py        Integration tests for Bronze + schema mapping
-test_anomaly_detection.py  Tests for anomaly detection
-test_s3_adapter.py      Tests for S3 adapter and bronze S3 integration
+test_normalizer.py      Silver normalization tests
+test_validator.py       Silver validation tests
+test_deduplicator.py    Silver deduplication tests
+test_quarantine.py      Silver quarantine tests
+test_silver_pipeline.py Bronze-to-Silver integration tests
+test_reconciliation.py  Real-data benchmark reconciliation (Expected_Results)
+IMPLEMENTATION_STATUS.md Component ownership and progress tracker
 requirements.txt        Python dependencies
 ```
 
@@ -56,10 +78,137 @@ These files are git-ignored and must never be committed.
 python test_pipeline.py
 ```
 
-### 4 – Run anomaly detection tests
+### 4 – Run the Silver layer
+
+```bash
+# Unit suites (normalization, validation, deduplication, quarantine)
+python test_normalizer.py
+python test_validator.py
+python test_deduplicator.py
+python test_quarantine.py
+
+# Bronze -> mapping -> Silver integration suite (synthetic regional CSVs;
+# also runs a real-data pass automatically when data/input/ is populated)
+python test_silver_pipeline.py
+
+# Real-data benchmark reconciliation against data/reference/
+# Expected_Results.csv; writes data/silver/, data/quarantine/ and
+# data/reports/ outputs (see below)
+python test_reconciliation.py
+
+# Or run everything under pytest
+python -m pytest test_normalizer.py test_validator.py test_deduplicator.py \
+    test_quarantine.py test_silver_pipeline.py test_reconciliation.py \
+    test_anomaly_detection.py test_s3_adapter.py test_pipeline.py -q
+
+# Transform the real regional files end to end once they are in data/input/
+python -c "from silver.pipeline import run_silver_for_input_dir as r; \
+    print(r()['silver_metadata'])"
+```
+
+### 5 – Run anomaly detection tests
 
 ```bash
 python test_anomaly_detection.py
+```
+
+---
+
+## Silver layer
+
+The Silver layer consumes the outputs of Bronze ingestion and schema
+mapping and produces an analysable, deduplicated policy dataset together
+with full audit trails. It is deliberately independent of the Streamlit
+dashboard, the Gold layer/MySQL loading and the ML anomaly detection.
+
+### Stages
+
+1. **Normalization** (`silver/normalizer.py`) — trims and collapses
+   whitespace; standardizes missing tokens (`n/a`, `null`, …) to missing;
+   parses premiums (`1500`, `1,932.27`, `£3,571.07`) to float; parses the
+   documented regional date formats (ISO, `DD/MM/YYYY`, `DD-MM-YYYY`,
+   `DD Mon YYYY`) to ISO-8601; standardizes `policy_type` casing through a
+   configurable map (unknown values are preserved, never invented). The
+   original premium and date strings are retained in
+   `raw_premium_amount` / `raw_start_date` for auditing, and invalid
+   values become NaN rather than being silently repaired.
+2. **Validation** (`silver/validator.py`) — config-driven rules from
+   `config/validation_rules.json`: mandatory fields, numeric bounds
+   (premium must be strictly positive), date validity, optional
+   categorical/format checks and a cross-field rule mechanism. Every rule
+   failure emits a machine-readable reason code plus a human-readable
+   message; a record can carry several codes at once.
+3. **Deduplication** (`silver/deduplicator.py`) — records are compared on
+   normalized values using the business key `policy_id`. Retention is
+   deterministic and based on the original source order
+   (`source_file`, then numeric `csv_line`, batch id only as final
+   tie-break). Exact full-payload duplicates of the retained record are
+   rejected with the benchmark reason `Duplicate policy ID`; a later
+   record that reuses the key with a different payload is RETAINED in the
+   Silver output (it is not business-invalid) and reported in
+   `duplicate_data` as a `conflicting` audit entry.
+4. **Quarantine** (`silver/quarantine.py`) — invalid records keep their
+   full original content and lineage, receive a stable `quarantine_id` and
+   a processing timestamp, and are exported both as a DataFrame and as a
+   machine-readable rejection report.
+
+The pipeline additionally builds `rejected_data`, the consolidated
+rejected-record output required by the benchmark: quarantined validation
+failures plus the rejected duplicates, each carrying a benchmark-compatible
+`rejection_reason` label (machine-readable codes stay in
+`rejection_reason_codes` / `rejection_reason_messages`). Quarantined rows
+never enter deduplication, so no record is counted twice and
+`total input == final valid + total rejected`.
+
+### Outputs
+
+| Key | Content |
+|---|---|
+| `silver_data` | Cleaned, normalized, validated, unique records. |
+| `quarantine_data` | Validation-failed records with all rejection reasons. |
+| `duplicate_data` | Duplicate audit view with retained-record references. |
+| `rejected_data` | Consolidated rejected records (validation failures + `Duplicate policy ID` rejections) with benchmark reason labels. |
+| `silver_metadata` | Statistics and audit information. |
+| `rejection_report` | Machine-readable rejection entries. |
+
+`write_silver_outputs(result)` persists the benchmark-facing files
+(all under `data/`, git-ignored): `silver/valid_policies.csv`,
+`quarantine/invalid_policies.csv`, `reports/duplicate_policies.csv` and
+`reports/processing_summary.json`. `test_reconciliation.py` additionally
+writes `reports/reconciliation_report.csv` — one row per input record
+keyed by `(source_file, csv_line)` with empty `mismatch_codes` for fully
+reconciled rows — after comparing status, reason, policy id and normalized
+premium/date values against `data/reference/Expected_Results.csv`.
+
+`silver_metadata` reports input, normalized, valid, invalid, duplicate and
+final Silver counts, the consolidated totals (`total_input == final_valid +
+total_rejected`, duplicates being a subset of rejected records), region-wise
+input/valid/rejected counts, the benchmark-compatible rejection reason
+distribution, validation failures by reason code, the duplicate breakdown,
+normalization statistics and per-batch audit entries (batch id, region,
+source file, row count, file hash). Failure counts by reason are
+record-level per code (a record failing two rules counts once under each
+code), so those counts can exceed the invalid record count.
+
+### Configuration and assumptions
+
+All normalization, validation and deduplication behaviour is configured
+under `config/` and documented in
+[`docs/config/validation_rules.md`](docs/config/validation_rules.md).
+Only rules supported by repository evidence are enabled by default; rules
+whose evidence is incomplete (the `policy_type` allow-list, the `policy_id`
+pattern, future-date rejection) ship disabled with explicit assumption
+notes. `customer_id` and `city` are optional because the Wales file has
+neither column.
+
+### Downstream integration
+
+The Silver output is the designed input for the separately owned anomaly
+detection component:
+
+```python
+from anomaly_detection import detect_anomalies
+enriched = detect_anomalies(result["silver_data"], contamination=0.05)
 ```
 
 ---
@@ -176,13 +325,31 @@ df, metadata = ingest_csv(file_path, region)
 from schema_mapping import map_schema
 mapped_df, report = map_schema(df, metadata, use_semantic=True)
 
-# Anomaly detection
+# Silver layer (normalization -> validation -> dedup -> quarantine)
+from silver.pipeline import (
+    run_silver_pipeline,       # from mapped batches
+    run_silver_from_csv,       # single regional CSV, end to end
+    run_silver_for_input_dir,  # every regional CSV found in data/input/
+    write_silver_outputs,      # persist benchmark-facing output files
+)
+result = run_silver_pipeline((mapped_df, metadata))
+result["silver_data"]        # clean, validated, unique records
+result["quarantine_data"]   # validation-failed records + all reasons
+result["duplicate_data"]    # duplicate audit view + retained references
+result["rejected_data"]     # consolidated rejected records (validation
+                            # failures + 'Duplicate policy ID' rejections)
+result["silver_metadata"]   # statistics and audit information
+result["rejection_report"]  # machine-readable rejection entries
+write_silver_outputs(result)  # writes data/silver/, data/quarantine/,
+                              # data/reports/ output files
+
+# Anomaly detection (consumes the Silver output)
 from anomaly_detection import detect_anomalies
-enriched_df = detect_anomalies(mapped_df, contamination=0.05)
+enriched_df = detect_anomalies(result["silver_data"], contamination=0.05)
 
 # S3 upload (called automatically by ingest_csv; also available standalone)
 from s3_adapter import upload_batch
-result = upload_batch(batch_dir, source_region, batch_id)
+result_s3 = upload_batch(batch_dir, source_region, batch_id)
 ```
 
 ---
