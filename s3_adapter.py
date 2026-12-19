@@ -1,35 +1,51 @@
 """
 s3_adapter.py
 -------------
-AWS S3 upload adapter for the PolicyFlow Bronze ingestion layer.
+S3-compatible upload adapter for the PolicyFlow Bronze ingestion layer.
+
+Supports both native AWS S3 and any S3-compatible endpoint (Backblaze B2,
+MinIO, Wasabi, etc.) through a single optional environment variable.
 
 Responsibilities
 ----------------
-* Read AWS_S3_BUCKET and AWS_REGION from environment variables.
+* Read AWS_S3_BUCKET, AWS_REGION, and optionally S3_ENDPOINT_URL from the
+  environment.  Credentials are never hardcoded.
 * Use boto3's default credential provider chain (environment variables,
-  ~/.aws/credentials, IAM role, etc.). Credentials are never hardcoded.
-* Upload a batch directory (CSV + metadata.json) to S3 under the key prefix
-      bronze/<source_region>/<batch_id>/
+  ~/.aws/credentials, IAM role, etc.).
+* Upload a batch directory (CSV + metadata.json) to the configured storage
+  under the key prefix  bronze/<source_region>/<batch_id>/
 * Return a result dict that bronze.py merges into its metadata.
-* When either env var is absent, or when any AWS error occurs, log a clear
+* When required env vars are absent, or when any error occurs, log a clear
   message and return a result indicating local-only storage -- the pipeline
   continues without interruption.
 
 Environment variables
 ---------------------
-AWS_S3_BUCKET   Name of the target S3 bucket (required for upload).
-AWS_REGION      AWS region string, e.g. "eu-west-2" (required for upload).
+AWS_S3_BUCKET       Name of the target bucket (required for upload).
+AWS_REGION          AWS/B2 region string, e.g. "eu-west-2" or "us-west-004"
+                    (required for upload).
+S3_ENDPOINT_URL     Custom S3-compatible endpoint URL.  Optional.
+                    Leave unset for native AWS S3.
+                    Set to the Backblaze B2 S3-compatible endpoint for B2:
+                      https://s3.<region>.backblazeb2.com
+                    Example: https://s3.us-west-004.backblazeb2.com
 
-Neither variable is required at import time or for the existing tests to pass.
+Credentials
+-----------
+AWS S3
+  AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN
+  (or ~/.aws/credentials, or an IAM role)
+
+Backblaze B2
+  Set AWS_ACCESS_KEY_ID to your B2 keyID.
+  Set AWS_SECRET_ACCESS_KEY to your B2 applicationKey.
+  boto3 picks these up through its standard credential provider chain --
+  no B2-specific SDK is required.
 
 S3 key layout
 -------------
 bronze/<source_region>/<batch_id>/England_Policies.csv
 bronze/<source_region>/<batch_id>/metadata.json
-
-This mirrors the local layout:
-  data/bronze/<batch_id>/England_Policies.csv
-  data/bronze/<batch_id>/metadata.json
 """
 
 from __future__ import annotations
@@ -73,19 +89,21 @@ def upload_batch(
         s3_error       str    Error message on failure, or "".
     """
     result: dict = {
-        "s3_enabled": False,
-        "s3_success": False,
-        "s3_bucket":  "",
-        "s3_prefix":  "",
-        "s3_files":   [],
-        "s3_error":   "",
+        "s3_enabled":       False,
+        "s3_success":       False,
+        "s3_bucket":        "",
+        "s3_prefix":        "",
+        "s3_files":         [],
+        "s3_error":         "",
+        "s3_endpoint_url":  "",   # "" means native AWS; non-empty means custom endpoint
     }
 
     # ------------------------------------------------------------------
     # 1. Read configuration from environment -- no crash if absent
     # ------------------------------------------------------------------
-    bucket = os.environ.get("AWS_S3_BUCKET", "").strip()
-    region = os.environ.get("AWS_REGION", "").strip()
+    bucket       = os.environ.get("AWS_S3_BUCKET",    "").strip()
+    region       = os.environ.get("AWS_REGION",        "").strip()
+    endpoint_url = os.environ.get("S3_ENDPOINT_URL",  "").strip() or None
 
     if not bucket:
         _log("AWS_S3_BUCKET not set -- skipping S3 upload, using local storage only.")
@@ -95,8 +113,9 @@ def upload_batch(
         _log("AWS_REGION not set -- skipping S3 upload, using local storage only.")
         return result
 
-    result["s3_enabled"] = True
-    result["s3_bucket"]  = bucket
+    result["s3_enabled"]      = True
+    result["s3_bucket"]       = bucket
+    result["s3_endpoint_url"] = endpoint_url or ""
 
     # ------------------------------------------------------------------
     # 2. Build the S3 key prefix
@@ -129,7 +148,9 @@ def upload_batch(
         return result
 
     try:
-        client = boto3.client("s3", region_name=region)
+        # endpoint_url=None is a no-op for native AWS; set it to a custom URL
+        # for Backblaze B2 or any other S3-compatible service.
+        client = boto3.client("s3", region_name=region, endpoint_url=endpoint_url)
     except Exception as exc:  # noqa: BLE001
         msg = f"Failed to create boto3 S3 client: {exc}"
         _log(f"ERROR: {msg}")
@@ -150,7 +171,8 @@ def upload_batch(
                 Key=s3_key,
             )
             uploaded.append(s3_key)
-            _log(f"Uploaded s3://{bucket}/{s3_key}")
+            endpoint_label = endpoint_url or "https://s3.amazonaws.com"
+            _log(f"Uploaded {endpoint_label}/{bucket}/{s3_key}")
         except (NoCredentialsError, PartialCredentialsError) as exc:
             msg = (
                 f"AWS credentials not found or incomplete: {exc}. "
@@ -176,9 +198,10 @@ def upload_batch(
 
     result["s3_files"]   = uploaded
     result["s3_success"] = True
+    endpoint_label = endpoint_url or "https://s3.amazonaws.com"
     _log(
         f"S3 upload complete: {len(uploaded)} file(s) -> "
-        f"s3://{bucket}/{prefix}"
+        f"{endpoint_label}/{bucket}/{prefix}"
     )
     return result
 

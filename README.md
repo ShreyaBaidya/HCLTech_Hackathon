@@ -18,6 +18,15 @@ silver/                 Silver layer package
   deduplicator.py       Business-key deduplication (deduplicate_dataframe)
   quarantine.py         Invalid-record quarantine (build_quarantine)
   pipeline.py            Orchestration (run_silver_pipeline)
+gold/                   Gold layer package
+  __init__.py           Package entry point
+  connection.py         MySQL connectivity (env-var credentials)
+  schema.py             DDL – create_tables() / drop_tables()
+  loader.py             load_silver_to_gold() – idempotent Silver → MySQL
+  analytics.py          SQL analytics functions
+  reporting.py          Streamlit-ready reporting dict builders
+  pipeline.py           End-to-end orchestration: Bronze → Silver → Gold
+  reconciliation.py     Batch reconciliation (Gold table counts vs log)
 anomaly_detection.py    Premium anomaly detection (detect_anomalies)
 s3_adapter.py           AWS S3 upload adapter (upload_batch)
 config/
@@ -36,6 +45,7 @@ data/
   quarantine/           Consolidated rejected records CSV (git-ignored)
   reports/              Duplicate audit, processing summary, reconciliation
                         report (git-ignored)
+.env.example            Safe credentials template (never commit .env)
 test_pipeline.py        Integration tests for Bronze + schema mapping
 test_normalizer.py      Silver normalization tests
 test_validator.py       Silver validation tests
@@ -43,6 +53,7 @@ test_deduplicator.py    Silver deduplication tests
 test_quarantine.py      Silver quarantine tests
 test_silver_pipeline.py Bronze-to-Silver integration tests
 test_reconciliation.py  Real-data benchmark reconciliation (Expected_Results)
+test_gold_loader.py     Gold layer unit + integration tests (SQLite, no MySQL)
 IMPLEMENTATION_STATUS.md Component ownership and progress tracker
 requirements.txt        Python dependencies
 ```
@@ -213,6 +224,201 @@ enriched = detect_anomalies(result["silver_data"], contamination=0.05)
 
 ---
 
+## Gold layer
+
+The Gold layer writes the final, analysis-ready dataset into MySQL and
+exposes analytics and reporting functions that the Streamlit dashboard can
+consume directly.
+
+### Repository layout (Gold additions)
+
+```
+gold/
+  __init__.py       Package entry point – re-exports all public symbols
+  connection.py     MySQL connectivity (env-var credentials, PyMySQL + SQLAlchemy)
+  schema.py         DDL: create_tables() / drop_tables()
+  loader.py         load_silver_to_gold() – idempotent Silver → MySQL transfer
+  analytics.py      SQL analytics functions (counts, premiums, quality rates, …)
+  reporting.py      High-level reporting dict builders for the Streamlit frontend
+  pipeline.py       End-to-end orchestration: Bronze → Silver → Gold
+  reconciliation.py Batch reconciliation: verifies Gold table counts vs batch log
+.env.example        Safe credentials template (never commit .env)
+test_gold_loader.py Unit and integration tests (SQLite in-memory, no MySQL needed)
+```
+
+### MySQL setup
+
+#### 1 – Install MySQL (once)
+
+```bash
+# Ubuntu / Debian
+sudo apt install mysql-server
+
+# macOS (Homebrew)
+brew install mysql
+
+# Windows – download the MySQL Installer from mysql.com
+```
+
+#### 2 – Create database and user
+
+```sql
+-- Run as the MySQL root user
+CREATE DATABASE policyflow_gold CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER 'policyflow_user'@'localhost' IDENTIFIED BY 'your_secure_password';
+GRANT ALL PRIVILEGES ON policyflow_gold.* TO 'policyflow_user'@'localhost';
+FLUSH PRIVILEGES;
+```
+
+#### 3 – Install Python dependencies
+
+```bash
+pip install -r requirements.txt
+```
+
+The three new dependencies are `pymysql>=1.1`, `sqlalchemy>=2.0`, and
+`python-dotenv>=1.0`.
+
+#### 4 – Configure credentials
+
+```bash
+cp .env.example .env
+# Edit .env and fill in GOLD_DB_HOST, GOLD_DB_USER, GOLD_DB_PASSWORD, GOLD_DB_NAME
+```
+
+Load the variables before running the pipeline:
+
+```bash
+# Linux / macOS
+source .env
+
+# Windows PowerShell
+Get-Content .env | ForEach-Object {
+    $k,$v = $_.Split('=',2)
+    if ($k -and -not $k.StartsWith('#')) { Set-Item "env:$k" $v }
+}
+```
+
+#### 5 – Create Gold tables
+
+```python
+from gold.schema import create_tables
+create_tables()          # Safe to run repeatedly (IF NOT EXISTS)
+```
+
+Or via the pipeline (tables are created automatically on first run):
+
+```python
+from gold.pipeline import run_gold_pipeline
+result = run_gold_pipeline()   # requires data/input/ to be populated
+```
+
+#### 6 – Run the full pipeline
+
+```bash
+python -c "
+from gold.pipeline import run_gold_pipeline
+r = run_gold_pipeline()
+m = r['silver_result']['silver_metadata']
+g = r['gold_load']
+print(f'Input: {m[\"input_record_count\"]}')
+print(f'Valid: {m[\"final_silver_record_count\"]}  Rejected: {m[\"total_rejected_record_count\"]}')
+print(f'Gold valid inserted: {g[\"valid_inserted\"]}  rejected: {g[\"rejected_inserted\"]}')
+"
+```
+
+#### 7 – Run Gold tests (no MySQL required)
+
+The tests use SQLite in-memory and do not need any server or credentials:
+
+```bash
+python test_gold_loader.py
+# or
+python -m pytest test_gold_loader.py -v
+```
+
+### Gold tables
+
+| Table | Content |
+|---|---|
+| `gold_valid_policies` | Clean, normalized, validated, deduplicated policy records from Silver `silver_data`. |
+| `gold_rejected_records` | Invalid and duplicate records from Silver `rejected_data`, with full rejection audit columns. |
+| `gold_batch_log` | One row per Silver pipeline batch: processing counts, quality metrics, file hash, S3 status. |
+
+### Duplicate prevention
+
+`gold_valid_policies` has a `UNIQUE KEY (source_file, csv_line, batch_id)`.
+This key is the immutable physical lineage triple that identifies every row in
+the original source CSV.  Its properties are:
+
+- **Idempotent batch replay** — re-loading the same batch skips rows whose
+  `(source_file, csv_line, batch_id)` already exists, so the pipeline can be
+  replayed without double-counting.
+- **Conflicting duplicates preserved** — Silver deliberately retains records
+  that share a `policy_id` but differ in payload (e.g. the same policy number
+  appearing in both the England and Scotland files).  Because the UNIQUE key
+  is on lineage rather than `policy_id`, both rows are stored in Gold and both
+  are available for analytics.
+
+The old `(policy_id, batch_id)` key would have silently dropped one of those
+conflicting rows on the second load, losing valid data.
+
+### Integration function signatures
+
+```python
+# Full end-to-end pipeline (Bronze → Silver → Gold)
+from gold.pipeline import run_gold_pipeline
+result = run_gold_pipeline(input_dir="data/input")
+result["gold_load"]["valid_inserted"]    # int
+result["gold_load"]["rejected_inserted"] # int
+
+# Load an already-computed Silver result into Gold
+from gold.pipeline import run_gold_from_silver_result
+gold_load = run_gold_from_silver_result(silver_result)
+
+# Create tables
+from gold.schema import create_tables
+create_tables()
+
+# Analytics (all return list[dict] or dict, Streamlit-ready)
+from gold.analytics import (
+    policy_counts_by_type,       # list[dict]: policy_type, policy_count, pct_of_total
+    premium_summary_by_region,   # list[dict]: source_region, total_premium, avg_premium, …
+    overall_premium_summary,     # dict: total_policies, total_premium, avg_premium, …
+    rejection_reason_distribution, # list[dict]: rejection_reason, record_count, pct_of_rejected
+    data_quality_pass_rate,      # dict: total_input, total_valid, pass_rate_pct, …
+    batch_processing_log,        # list[dict]: batch_id, source_region, counts, …
+    policy_type_premium_breakdown, # list[dict]: policy_type × region cross-tab
+    regional_policy_summary,     # list[dict]: per-region quality + premium KPIs
+)
+
+# Reporting (pre-assembled dicts for Streamlit widgets)
+from gold.reporting import (
+    get_dashboard_summary,  # all KPIs + chart data for the top-level dashboard
+    get_regional_report,    # per-region summary with policy_type breakdown
+    get_rejection_report,   # rejection reason distribution + totals
+    get_batch_report,       # recent batch history
+    get_full_report,        # all of the above in one call
+)
+
+summary = get_dashboard_summary()
+# summary["total_valid_policies"]   int
+# summary["pass_rate_pct"]          float
+# summary["total_premium"]          float
+# summary["policy_counts_by_type"]  list[dict]  → st.dataframe(pd.DataFrame(...))
+# summary["premium_by_region"]      list[dict]  → st.bar_chart(...)
+# summary["rejection_distribution"] list[dict]  → st.bar_chart(...)
+
+# Reconciliation
+from gold.reconciliation import reconcile_gold_load
+report = reconcile_gold_load()
+# report["status"]          "PASS" or "FAIL"
+# report["discrepancies"]   list[str]  – empty on PASS
+# report["counts"]          dict       – raw row counts for debugging
+```
+
+---
+
 ## AWS S3 integration
 
 The Bronze layer will upload each batch's CSV and `metadata.json` to S3
@@ -224,11 +430,21 @@ pipeline continues without interruption.
 
 | Variable | Description | Example |
 |---|---|---|
-| `AWS_S3_BUCKET` | Target S3 bucket name | `policyflow-bronze-dev` |
+| `AWS_S3_BUCKET` | Target bucket name | `policyflow-bronze-dev` |
 | `AWS_REGION` | AWS region of the bucket | `eu-west-2` |
 
-Both variables must be set for S3 upload to be attempted.  If either is
+Both variables must be set for any upload to be attempted.  If either is
 absent the adapter logs a single notice and returns immediately.
+
+### Optional environment variable
+
+| Variable | Description | Example |
+|---|---|---|
+| `S3_ENDPOINT_URL` | Custom S3-compatible endpoint URL | `https://s3.us-west-004.backblazeb2.com` |
+
+Leave `S3_ENDPOINT_URL` unset for native AWS S3.  Set it to a Backblaze B2
+(or MinIO, Wasabi, etc.) endpoint to use an alternative storage backend with
+the same boto3 SDK and credential chain — no extra libraries required.
 
 ### Authentication
 
@@ -283,28 +499,113 @@ bronze/England/batch_abc123def456/England_Policies.csv
 bronze/England/batch_abc123def456/metadata.json
 ```
 
+This layout is **identical** for AWS S3 and Backblaze B2.
+
 ### Verifying an upload
 
 ```bash
+# AWS S3
 aws s3 ls s3://policyflow-bronze-dev/bronze/ --recursive
+
+# Backblaze B2 (using the AWS CLI with endpoint override)
+aws s3 ls s3://policyflow-b2-bucket/bronze/ --recursive \
+  --endpoint-url https://s3.us-west-004.backblazeb2.com
 ```
 
 ### Bucket prerequisites
 
-The S3 bucket must already exist.  The adapter **does not create AWS
-resources automatically**.  Recommended bucket settings:
+The bucket must already exist before running the pipeline.  The adapter
+**does not create buckets automatically**.  Recommended settings for both
+AWS and B2:
 
-- Versioning: enabled
-- Server-side encryption: SSE-S3 or SSE-KMS
+- Versioning: enabled (AWS) / file versions on (B2)
+- Server-side encryption: SSE-S3 or SSE-KMS (AWS); B2 encrypts at rest by default
 - Block public access: all options enabled
-- Bucket policy: restrict to the IAM role or user running the pipeline
+- Access policy: restrict to the IAM user/role or B2 application key
+
+---
+
+## Backblaze B2 integration
+
+Backblaze B2 provides an [S3-Compatible API](https://www.backblaze.com/docs/cloud-storage-s3-compatible-api).
+The adapter uses it through boto3 with no additional dependencies.
+
+### Quick-start
+
+1. **Create a B2 bucket** in the Backblaze web console.
+   Note the bucket name and the **endpoint** shown on the bucket's
+   "Endpoint" tab (format: `s3.<region>.backblazeb2.com`).
+
+2. **Create an application key** with `readFiles` and `writeFiles`
+   permissions scoped to that bucket.
+   Note the **keyID** (plays the role of `AWS_ACCESS_KEY_ID`) and the
+   **applicationKey** (plays the role of `AWS_SECRET_ACCESS_KEY`).
+
+3. **Set environment variables**:
+
+```bash
+export AWS_S3_BUCKET=your-b2-bucket-name
+export AWS_REGION=us-west-004          # the B2 region from the endpoint
+export S3_ENDPOINT_URL=https://s3.us-west-004.backblazeb2.com
+export AWS_ACCESS_KEY_ID=your_b2_keyID
+export AWS_SECRET_ACCESS_KEY=your_b2_applicationKey
+```
+
+On Windows (PowerShell):
+
+```powershell
+$env:AWS_S3_BUCKET       = "your-b2-bucket-name"
+$env:AWS_REGION          = "us-west-004"
+$env:S3_ENDPOINT_URL     = "https://s3.us-west-004.backblazeb2.com"
+$env:AWS_ACCESS_KEY_ID   = "your_b2_keyID"
+$env:AWS_SECRET_ACCESS_KEY = "your_b2_applicationKey"
+```
+
+4. **Run the pipeline normally** — no code changes are needed:
+
+```bash
+python test_pipeline.py
+```
+
+### B2 endpoint format
+
+| B2 region | Endpoint URL |
+|---|---|
+| us-west-004 | `https://s3.us-west-004.backblazeb2.com` |
+| eu-central-003 | `https://s3.eu-central-003.backblazeb2.com` |
+| us-east-005 | `https://s3.us-east-005.backblazeb2.com` |
+
+Find the correct endpoint for your bucket under **Buckets → (your bucket) →
+Endpoint** in the Backblaze web console.
+
+### What is stored in metadata.json
+
+When B2 is configured the `metadata.json` written alongside each archived
+batch includes:
+
+```json
+{
+  "s3_enabled":      true,
+  "s3_success":      true,
+  "s3_bucket":       "your-b2-bucket-name",
+  "s3_prefix":       "bronze/England/batch_abc123/",
+  "s3_files":        ["bronze/England/batch_abc123/England_Policies.csv",
+                      "bronze/England/batch_abc123/metadata.json"],
+  "s3_error":        "",
+  "s3_endpoint_url": "https://s3.us-west-004.backblazeb2.com"
+}
+```
+
+`s3_endpoint_url` is `""` for native AWS and the full B2 endpoint URL when
+B2 is configured — downstream teammates can use this to identify where each
+batch was archived.
 
 ---
 
 ## Running tests without AWS credentials
 
 The S3 adapter tests use `unittest.mock` to intercept all boto3 calls.
-No real AWS credentials or network access are required:
+No real AWS or B2 credentials or network access are required:
 
 ```bash
 python test_s3_adapter.py
@@ -318,8 +619,9 @@ python test_s3_adapter.py
 # Bronze ingestion
 from bronze import ingest_csv
 df, metadata = ingest_csv(file_path, region)
-# metadata now includes s3_enabled, s3_success, s3_bucket,
-# s3_prefix, s3_files, s3_error keys.
+# metadata keys include:
+#   s3_enabled, s3_success, s3_bucket, s3_prefix,
+#   s3_files, s3_error, s3_endpoint_url
 
 # Schema mapping
 from schema_mapping import map_schema
@@ -347,9 +649,11 @@ write_silver_outputs(result)  # writes data/silver/, data/quarantine/,
 from anomaly_detection import detect_anomalies
 enriched_df = detect_anomalies(result["silver_data"], contamination=0.05)
 
-# S3 upload (called automatically by ingest_csv; also available standalone)
+# S3 / B2 upload (called automatically by ingest_csv; also available standalone)
 from s3_adapter import upload_batch
 result_s3 = upload_batch(batch_dir, source_region, batch_id)
+# result_s3 keys: s3_enabled, s3_success, s3_bucket, s3_prefix,
+#                 s3_files, s3_error, s3_endpoint_url
 ```
 
 ---
@@ -358,5 +662,7 @@ result_s3 = upload_batch(batch_dir, source_region, batch_id)
 
 - Credentials must never appear in source code, committed files, or logs.
 - `.env` files and `aws_credentials` are listed in `.gitignore`.
+- The `s3_adapter.py` log lines show bucket names and object keys but
+  never access keys, secret keys, or session tokens.
 - The `data/` directory is fully git-ignored; raw datasets and generated
   outputs are never committed.
