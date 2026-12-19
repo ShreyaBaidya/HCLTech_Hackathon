@@ -1,0 +1,140 @@
+{
+  "_comment": "Canonical schema for PolicyFlow. Each entry maps one target field to its known source aliases and a human-readable description used for semantic matching.",
+  "canonical_columns": [
+    "policy_id",
+    "customer_id",
+    "customer_name",
+    "policy_type",
+    "premium_amount",
+    "start_date",
+    "city",
+    "source_file",
+    "source_region",
+    "csv_line",
+    "batch_id"
+  ],
+  "mappings": {
+    "policy_id": {
+      "description": "Unique identifier for the insurance policy",
+      "aliases": [
+        "policy_id",
+        "policyid",
+        "policy_number",
+        "policynumber",
+        "policy_no",
+        "policyno",
+        "pol_id",
+        "polid",
+        "pol_no",
+        "polno"
+      ]
+    },
+    "customer_id": {
+      "description": "Unique identifier for the customer or policyholder",
+      "aliases": [
+        "customer_id",
+        "customerid",
+        "cust_id",
+        "custid",
+        "client_id",
+        "clientid",
+        "member_id",
+        "memberid"
+      ]
+    },
+    "customer_name": {
+      "description": "Full name of the customer or insured person",
+      "aliases": [
+        "customer_name",
+        "customername",
+        "customer_fullname",
+        "customerfullname",
+        "insured_name",
+        "insuredname",
+        "policyholder_name",
+        "policyholdername",
+        "client_name",
+        "clientname",
+        "full_name",
+        "fullname",
+        "name"
+      ]
+    },
+    "policy_type": {
+      "description": "Category or type of insurance policy such as life, health, motor or home",
+      "aliases": [
+        "policy_type",
+        "policytype",
+        "insurance_type",
+        "insurancetype",
+        "policy_category",
+        "policycategory",
+        "coverage_type",
+        "coveragetype",
+        "product_type",
+        "producttype",
+        "plan_type",
+        "plantype",
+        "type_of_policy",
+        "typeofpolicy"
+      ]
+    },
+    "premium_amount": {
+      "description": "Annual or periodic premium amount paid by the customer",
+      "aliases": [
+        "premium_amount",
+        "premiumamount",
+        "premium",
+        "annual_premium",
+        "annualpremium",
+        "policy_premium",
+        "policypremium",
+        "premium_value",
+        "premiumvalue",
+        "amount",
+        "cost"
+      ]
+    },
+    "start_date": {
+      "description": "Date the policy coverage begins or became effective",
+      "aliases": [
+        "start_date",
+        "startdate",
+        "effective_date",
+        "effectivedate",
+        "commencement_date",
+        "commencementdate",
+        "inception_date",
+        "inceptiondate",
+        "policy_start_date",
+        "policystartdate",
+        "coverage_start",
+        "coveragestart",
+        "begin_date",
+        "begindate"
+      ]
+    },
+    "city": {
+      "description": "City or town where the customer or risk is located",
+      "aliases": [
+        "city",
+        "town",
+        "location",
+        "city_name",
+        "cityname",
+        "place",
+        "district",
+        "municipality"
+      ]
+    }
+  },
+  "fuzzy_matching": {
+    "threshold": 0.75,
+    "ambiguity_threshold": 0.05
+  },
+  "semantic_matching": {
+    "model": "all-MiniLM-L6-v2",
+    "threshold": 0.25,
+    "auto_accept_threshold": 0.65
+  }
+}

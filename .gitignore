@@ -1,0 +1,37 @@
+# ── Policy datasets (raw and processed) ──────────────────────────────────────
+data/input/
+data/bronze/
+data/mapped/
+
+# ── Python caches ─────────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+
+# ── Virtual environments ──────────────────────────────────────────────────────
+.venv/
+venv/
+env/
+.env/
+
+# ── Credentials and secrets ───────────────────────────────────────────────────
+.env
+*.env
+secrets.json
+credentials.json
+aws_credentials
+
+# ── Sentence-transformers model cache ─────────────────────────────────────────
+# (models are large binary files; teammates fetch on first run)
+.cache/
+
+# ── OS artefacts ──────────────────────────────────────────────────────────────
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# ── IDE / editor ──────────────────────────────────────────────────────────────
+.idea/
+.vscode/
+*.swp
