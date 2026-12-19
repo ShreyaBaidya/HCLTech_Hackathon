@@ -7,10 +7,17 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
-# Ensure project root is on Python path so teammate modules import cleanly
+# Ensure project root is on Python path
 PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
+
+# Load .env credentials if present (for MySQL / Backblaze B2 / S3)
+try:
+    from dotenv import load_dotenv
+    load_dotenv(PROJECT_ROOT / ".env")
+except Exception:
+    pass
 
 from bronze import ingest_csv
 from schema_mapping import map_schema
@@ -22,12 +29,28 @@ try:
 except Exception:
     HAS_ANOMALY_MODEL = False
 
+try:
+    from gold.connection import test_connection
+    from gold.schema import create_tables
+    from gold.pipeline import run_gold_from_silver_result
+    from gold.reconciliation import verify_accounting_identity
+    from gold.analytics import (
+        premium_summary_by_region,
+        policy_type_premium_breakdown,
+        top_policies_by_premium,
+        monthly_policy_starts,
+    )
+    HAS_GOLD_LAYER = True
+except Exception as gold_import_err:
+    HAS_GOLD_LAYER = False
+    GOLD_IMPORT_ERROR = str(gold_import_err)
+
 # ==========================================
 # PAGE SETUP & CONSTANTS
 # ==========================================
 st.set_page_config(page_title="PolicyFlow AI", layout="wide")
 st.title("PolicyFlow — Policy Data Standardization & Validation")
-st.caption("Bronze Ingestion -> Dynamic Schema Mapping -> Silver Validation & Deduplication -> Anomaly Detection")
+st.caption("Bronze Ingestion -> Dynamic Schema Mapping -> Silver Validation & Anomaly Detection -> Gold MySQL Analytics")
 
 STANDARD_DATA_COLS = [
     "policy_id",
@@ -43,36 +66,40 @@ DROPDOWN_OPTIONS = STANDARD_DATA_COLS + ["Extra / Ignore"]
 # ==========================================
 # SESSION STATE (PERSISTS ACROSS UPLOADS)
 # ==========================================
-if "uploaded_hashes" not in st.session_state:
-    st.session_state.uploaded_hashes = {}       # {sha256: batch_id} for Replay Protection
-if "staged_upload" not in st.session_state:
-    st.session_state.staged_upload = None       # Holds Bronze + Mapping preview before clicking Run
-if "approved_batches" not in st.session_state:
-    st.session_state.approved_batches = []      # List of (mapped_df, metadata) tuples
-if "batch_timestamps" not in st.session_state:
-    st.session_state.batch_timestamps = {}      # {batch_id: "HH:MM:SS"}
-if "silver_df" not in st.session_state:
-    st.session_state.silver_df = pd.DataFrame()
-if "quarantine_df" not in st.session_state:
-    st.session_state.quarantine_df = pd.DataFrame()
-if "duplicate_df" not in st.session_state:
-    st.session_state.duplicate_df = pd.DataFrame()
-if "rejected_df" not in st.session_state:
-    st.session_state.rejected_df = pd.DataFrame()
-if "silver_metadata" not in st.session_state:
-    st.session_state.silver_metadata = {}
+defaults = {
+    "uploaded_hashes": {},
+    "staged_upload": None,
+    "approved_batches": [],
+    "batch_timestamps": {},
+    "silver_df": pd.DataFrame(),
+    "quarantine_df": pd.DataFrame(),
+    "duplicate_df": pd.DataFrame(),
+    "rejected_df": pd.DataFrame(),
+    "silver_metadata": {},
+    "last_silver_result": None,
+    "gold_load_status": None,
+    "auto_sync_gold": False,
+}
+for k, v in defaults.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
+
 
 # ==========================================
 # HELPER FUNCTIONS
 # ==========================================
 def get_anomaly_mask(df: pd.DataFrame) -> pd.Series:
-    """Return True for rows flagged as anomalies (IsolationForest uses -1)."""
+    """Return True for rows flagged as anomalies (handles bool, -1/1, and 1/0 flags)."""
     if df.empty or "anomaly_flag" not in df.columns:
         return pd.Series(False, index=df.index)
     col = df["anomaly_flag"]
     if pd.api.types.is_bool_dtype(col):
         return col.fillna(False)
-    return col == -1
+    numeric = pd.to_numeric(col, errors="coerce")
+    unique_vals = set(numeric.dropna().unique())
+    if -1 in unique_vals:
+        return numeric == -1
+    return numeric == 1
 
 
 def apply_user_mapping_overrides(
@@ -101,7 +128,7 @@ def apply_user_mapping_overrides(
 
 
 def build_batch_audit_df() -> pd.DataFrame:
-    """Create a clean batch-level summary table from all approved batches."""
+    """Create a batch-level summary table from all approved batches."""
     if not st.session_state.approved_batches:
         return pd.DataFrame()
 
@@ -142,8 +169,20 @@ def apply_filters(df: pd.DataFrame, regions: list[str], batches: list[str]) -> p
     return df[mask]
 
 
+def sync_silver_to_gold(silver_result: dict) -> tuple[bool, dict | str]:
+    """Safely create Gold tables (if needed) and load Silver results into MySQL."""
+    if not HAS_GOLD_LAYER:
+        return False, f"Gold layer import unavailable: {GOLD_IMPORT_ERROR}"
+    try:
+        create_tables()
+        load_stats = run_gold_from_silver_result(silver_result)
+        return True, load_stats
+    except Exception as exc:
+        return False, str(exc)
+
+
 # ==========================================
-# SIDEBAR FILTERS (LEFT PANEL)
+# SIDEBAR FILTERS & GOLD SYNC CONTROLS
 # ==========================================
 st.sidebar.header("Dashboard Filters")
 audit_df = build_batch_audit_df()
@@ -161,16 +200,29 @@ else:
 
     st.sidebar.divider()
     if st.sidebar.button("Reset Demo Data"):
-        st.session_state.uploaded_hashes = {}
-        st.session_state.staged_upload = None
-        st.session_state.approved_batches = []
-        st.session_state.batch_timestamps = {}
-        st.session_state.silver_df = pd.DataFrame()
-        st.session_state.quarantine_df = pd.DataFrame()
-        st.session_state.duplicate_df = pd.DataFrame()
-        st.session_state.rejected_df = pd.DataFrame()
-        st.session_state.silver_metadata = {}
+        for k, v in defaults.items():
+            st.session_state[k] = v.copy() if isinstance(v, (dict, list)) else (pd.DataFrame() if isinstance(v, pd.DataFrame) else v)
         st.rerun()
+
+st.sidebar.divider()
+st.sidebar.subheader("Gold Layer (MySQL)")
+st.session_state.auto_sync_gold = st.sidebar.checkbox(
+    "Auto-sync to Gold MySQL on Run",
+    value=st.session_state.auto_sync_gold,
+    help="Enable once your MySQL database credentials are configured in .env",
+)
+if st.sidebar.button("Test MySQL Connection"):
+    if not HAS_GOLD_LAYER:
+        st.sidebar.error(f"Gold module missing dependency: {GOLD_IMPORT_ERROR}")
+    else:
+        try:
+            conn_info = test_connection()
+            if conn_info.get("connected") or conn_info.get("status") == "ok" or conn_info.get("ok"):
+                st.sidebar.success("MySQL connected!")
+            else:
+                st.sidebar.info(f"Connection response: {conn_info}")
+        except Exception as exc:
+            st.sidebar.error(f"MySQL offline: {exc}")
 
 filtered_silver = apply_filters(st.session_state.silver_df, selected_regions, selected_batches)
 filtered_quarantine = apply_filters(st.session_state.quarantine_df, selected_regions, selected_batches)
@@ -179,13 +231,14 @@ filtered_rejected = apply_filters(st.session_state.rejected_df, selected_regions
 filtered_audit = apply_filters(audit_df, selected_regions, selected_batches)
 
 # ==========================================
-# MAIN 4 TABS
+# MAIN 5 TABS
 # ==========================================
-tab1, tab2, tab3, tab4 = st.tabs([
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
     "1. Upload & Map (Bronze)",
     "2. KPIs & Audit History",
     "3. Valid Policies & Anomalies",
     "4. Quarantine & Downloads",
+    "5. Gold Analytics (MySQL)",
 ])
 
 # ==========================================
@@ -197,7 +250,11 @@ with tab1:
     with col_reg:
         region = st.selectbox("Select Region", ["England", "Scotland", "Wales", "Other"])
     with col_sem:
-        use_semantic = st.checkbox("Use Semantic AI Mapping", value=True, help="Automatically falls back to fuzzy matching if sentence-transformers is not installed.")
+        use_semantic = st.checkbox(
+            "Use Semantic AI Mapping",
+            value=True,
+            help="Automatically falls back to fuzzy matching if sentence-transformers is not installed.",
+        )
 
     uploaded_file = st.file_uploader("Choose a CSV file", type=["csv"])
 
@@ -206,7 +263,6 @@ with tab1:
         file_hash = hashlib.sha256(file_bytes).hexdigest()
         stage_key = (file_hash, region, uploaded_file.name, use_semantic)
 
-        # Run Bronze ingestion + Schema Mapping ONCE per file/region selection
         if st.session_state.staged_upload is None or st.session_state.staged_upload["key"] != stage_key:
             with st.spinner("Running Bronze ingestion and Schema Mapping..."):
                 with tempfile.TemporaryDirectory() as tmp_dir:
@@ -248,7 +304,6 @@ with tab1:
         )
         st.caption(f"SHA-256 Fingerprint: `{file_hash[:20]}...`")
 
-        # Replay Protection Check
         is_duplicate_file = file_hash in st.session_state.uploaded_hashes
         if is_duplicate_file:
             old_batch = st.session_state.uploaded_hashes[file_hash]
@@ -281,20 +336,20 @@ with tab1:
             },
         )
 
-        if st.button("Approve Mapping & Run Silver Pipeline", type="primary", disabled=is_duplicate_file):
+        if st.button("Approve Mapping & Run Pipeline", type="primary", disabled=is_duplicate_file):
             with st.spinner("Running Silver normalization, validation, deduplication, and anomaly detection..."):
                 final_mapped_df = apply_user_mapping_overrides(
                     ingested_df, staged["mapped_df"], mapping_df, edited_mapping
                 )
 
-                # Add this approved batch and run Silver pipeline across all batches
                 st.session_state.approved_batches.append((final_mapped_df, metadata))
                 st.session_state.uploaded_hashes[file_hash] = metadata["batch_id"]
                 st.session_state.batch_timestamps[metadata["batch_id"]] = datetime.now().strftime("%H:%M:%S")
 
                 result = run_silver_pipeline(st.session_state.approved_batches)
+                st.session_state.last_silver_result = result
 
-                silver_df = result["silver_data"]
+                silver_df = result["silver_data"].copy()
                 if HAS_ANOMALY_MODEL and len(silver_df) >= 5:
                     try:
                         silver_df = detect_anomalies(silver_df, contamination=0.05)
@@ -307,11 +362,12 @@ with tab1:
                 st.session_state.rejected_df = result["rejected_data"]
                 st.session_state.silver_metadata = result["silver_metadata"]
 
-                # === TEAMMATE HOOK (Gold Phase - MySQL & Cloud Storage) ===
-                # Once the Gold branch is merged, save silver_df, quarantine_df, and
-                # result["silver_metadata"] to MySQL / S3 right here.
+                # Optional Auto-Sync into Gold MySQL
+                if st.session_state.auto_sync_gold:
+                    ok, payload = sync_silver_to_gold(result)
+                    st.session_state.gold_load_status = {"ok": ok, "payload": payload}
 
-            st.success(f"Batch **{metadata['batch_id']}** ({region}) processed! Check Tabs 2, 3, and 4.")
+            st.success(f"Batch **{metadata['batch_id']}** ({region}) processed! Check Tabs 2–5.")
             st.rerun()
     else:
         st.info("Upload `England_Policies.csv`, `Scotland_Policies.csv`, or `Wales_Policies.csv` above to start.")
@@ -323,7 +379,7 @@ with tab2:
     st.subheader("Executive KPIs & Reconciliation")
 
     if filtered_audit.empty:
-        st.warning("No data processed yet. Upload a CSV and click 'Approve Mapping & Run Silver Pipeline' in Tab 1.")
+        st.warning("No data processed yet. Upload a CSV and click 'Approve Mapping & Run Pipeline' in Tab 1.")
     else:
         total_rows = int(filtered_audit["total_rows"].sum())
         valid_count = len(filtered_silver)
@@ -346,10 +402,7 @@ with tab2:
 
         with chart_col1:
             st.write("**Valid vs. Rejected by Region**")
-            region_summary = (
-                filtered_audit.groupby("source_region")[["valid_rows", "rejected_rows"]]
-                .sum()
-            )
+            region_summary = filtered_audit.groupby("source_region")[["valid_rows", "rejected_rows"]].sum()
             st.bar_chart(region_summary)
 
         with chart_col2:
@@ -426,3 +479,99 @@ with tab4:
                 file_name="batch_audit_summary.csv",
                 mime="text/csv",
             )
+
+# ==========================================
+# TAB 5: GOLD LAYER (MYSQL) ANALYTICS
+# ==========================================
+with tab5:
+    st.subheader("Gold Layer — MySQL Persistence & Executive Analytics")
+
+    col_sync, col_refresh = st.columns([1, 1])
+    with col_sync:
+        if st.button(
+            "Push Current Silver Batches to Gold (MySQL)",
+            type="primary",
+            disabled=(st.session_state.last_silver_result is None or not HAS_GOLD_LAYER),
+        ):
+            with st.spinner("Writing Gold policies, quarantine records, and batch logs to MySQL..."):
+                ok, payload = sync_silver_to_gold(st.session_state.last_silver_result)
+                st.session_state.gold_load_status = {"ok": ok, "payload": payload}
+
+    if st.session_state.gold_load_status:
+        status = st.session_state.gold_load_status
+        if status["ok"]:
+            p = status["payload"]
+            st.success(
+                f"Synced to Gold MySQL! Valid inserted: **{p.get('valid_inserted', 0)}** | "
+                f"Rejected inserted: **{p.get('rejected_inserted', 0)}** | "
+                f"Batch logs: **{p.get('batch_logs_inserted', 0)}**"
+            )
+        else:
+            st.error(f"Gold MySQL sync failed: {status['payload']}")
+
+    st.divider()
+
+    # Try querying live Gold MySQL analytics; fall back cleanly to Silver DataFrame preview if MySQL is offline
+    mysql_live = False
+    if HAS_GOLD_LAYER:
+        try:
+            reg_rows = premium_summary_by_region()
+            type_rows = policy_type_premium_breakdown()
+            top_rows = top_policies_by_premium(n=10)
+            monthly_rows = monthly_policy_starts()
+            recon = verify_accounting_identity()
+            mysql_live = True
+        except Exception as exc:
+            st.info(
+                "MySQL Gold database is not connected yet (showing local Silver analytics preview below). "
+                f"Configure `.env` with your team's MySQL credentials to enable live SQL queries. Details: `{exc}`"
+            )
+
+    if mysql_live:
+        st.success("Connected to live Gold MySQL Warehouse")
+        if isinstance(recon, dict):
+            st.write("**Gold Reconciliation Check**")
+            st.json(recon)
+
+        g1, g2 = st.columns(2)
+        with g1:
+            st.write("**Premium Summary by Region (MySQL)**")
+            st.dataframe(pd.DataFrame(reg_rows))
+        with g2:
+            st.write("**Policy Type Premium Breakdown (MySQL)**")
+            st.dataframe(pd.DataFrame(type_rows))
+
+        g3, g4 = st.columns(2)
+        with g3:
+            st.write("**Top 10 Policies by Premium (MySQL)**")
+            st.dataframe(pd.DataFrame(top_rows))
+        with g4:
+            st.write("**Monthly Policy Starts (MySQL)**")
+            st.dataframe(pd.DataFrame(monthly_rows))
+    elif not filtered_silver.empty:
+        st.write("**Local Analytics Preview (Ready to Persist to Gold MySQL)**")
+        p1, p2 = st.columns(2)
+        with p1:
+            st.write("**Premium Summary by Region**")
+            reg_preview = (
+                filtered_silver.groupby("source_region")["premium_amount"]
+                .agg(["count", "sum", "mean", "max"])
+                .round(2)
+                .reset_index()
+            )
+            st.dataframe(reg_preview)
+        with p2:
+            st.write("**Policy Type Breakdown**")
+            type_preview = (
+                filtered_silver.groupby("policy_type")["premium_amount"]
+                .agg(["count", "sum", "mean"])
+                .round(2)
+                .reset_index()
+            )
+            st.dataframe(type_preview)
+
+        st.write("**Top 10 Policies by Premium**")
+        top_cols = [c for c in ["policy_id", "customer_name", "source_region", "policy_type", "premium_amount", "start_date"] if c in filtered_silver.columns]
+        st.dataframe(filtered_silver.sort_values("premium_amount", ascending=False)[top_cols].head(10))
+    else:
+        st.warning("Process at least one CSV in Tab 1 (or connect MySQL in `.env`) to view Gold Analytics.")
