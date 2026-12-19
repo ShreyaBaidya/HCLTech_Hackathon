@@ -18,6 +18,15 @@ silver/                 Silver layer package
   deduplicator.py       Business-key deduplication (deduplicate_dataframe)
   quarantine.py         Invalid-record quarantine (build_quarantine)
   pipeline.py            Orchestration (run_silver_pipeline)
+gold/                   Gold layer package
+  __init__.py           Package entry point
+  connection.py         MySQL connectivity (env-var credentials)
+  schema.py             DDL – create_tables() / drop_tables()
+  loader.py             load_silver_to_gold() – idempotent Silver → MySQL
+  analytics.py          SQL analytics functions
+  reporting.py          Streamlit-ready reporting dict builders
+  pipeline.py           End-to-end orchestration: Bronze → Silver → Gold
+  reconciliation.py     Batch reconciliation (Gold table counts vs log)
 anomaly_detection.py    Premium anomaly detection (detect_anomalies)
 s3_adapter.py           AWS S3 upload adapter (upload_batch)
 config/
@@ -36,6 +45,7 @@ data/
   quarantine/           Consolidated rejected records CSV (git-ignored)
   reports/              Duplicate audit, processing summary, reconciliation
                         report (git-ignored)
+.env.example            Safe credentials template (never commit .env)
 test_pipeline.py        Integration tests for Bronze + schema mapping
 test_normalizer.py      Silver normalization tests
 test_validator.py       Silver validation tests
@@ -43,6 +53,7 @@ test_deduplicator.py    Silver deduplication tests
 test_quarantine.py      Silver quarantine tests
 test_silver_pipeline.py Bronze-to-Silver integration tests
 test_reconciliation.py  Real-data benchmark reconciliation (Expected_Results)
+test_gold_loader.py     Gold layer unit + integration tests (SQLite, no MySQL)
 IMPLEMENTATION_STATUS.md Component ownership and progress tracker
 requirements.txt        Python dependencies
 ```
@@ -209,6 +220,201 @@ detection component:
 ```python
 from anomaly_detection import detect_anomalies
 enriched = detect_anomalies(result["silver_data"], contamination=0.05)
+```
+
+---
+
+## Gold layer
+
+The Gold layer writes the final, analysis-ready dataset into MySQL and
+exposes analytics and reporting functions that the Streamlit dashboard can
+consume directly.
+
+### Repository layout (Gold additions)
+
+```
+gold/
+  __init__.py       Package entry point – re-exports all public symbols
+  connection.py     MySQL connectivity (env-var credentials, PyMySQL + SQLAlchemy)
+  schema.py         DDL: create_tables() / drop_tables()
+  loader.py         load_silver_to_gold() – idempotent Silver → MySQL transfer
+  analytics.py      SQL analytics functions (counts, premiums, quality rates, …)
+  reporting.py      High-level reporting dict builders for the Streamlit frontend
+  pipeline.py       End-to-end orchestration: Bronze → Silver → Gold
+  reconciliation.py Batch reconciliation: verifies Gold table counts vs batch log
+.env.example        Safe credentials template (never commit .env)
+test_gold_loader.py Unit and integration tests (SQLite in-memory, no MySQL needed)
+```
+
+### MySQL setup
+
+#### 1 – Install MySQL (once)
+
+```bash
+# Ubuntu / Debian
+sudo apt install mysql-server
+
+# macOS (Homebrew)
+brew install mysql
+
+# Windows – download the MySQL Installer from mysql.com
+```
+
+#### 2 – Create database and user
+
+```sql
+-- Run as the MySQL root user
+CREATE DATABASE policyflow_gold CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
+CREATE USER 'policyflow_user'@'localhost' IDENTIFIED BY 'your_secure_password';
+GRANT ALL PRIVILEGES ON policyflow_gold.* TO 'policyflow_user'@'localhost';
+FLUSH PRIVILEGES;
+```
+
+#### 3 – Install Python dependencies
+
+```bash
+pip install -r requirements.txt
+```
+
+The three new dependencies are `pymysql>=1.1`, `sqlalchemy>=2.0`, and
+`python-dotenv>=1.0`.
+
+#### 4 – Configure credentials
+
+```bash
+cp .env.example .env
+# Edit .env and fill in GOLD_DB_HOST, GOLD_DB_USER, GOLD_DB_PASSWORD, GOLD_DB_NAME
+```
+
+Load the variables before running the pipeline:
+
+```bash
+# Linux / macOS
+source .env
+
+# Windows PowerShell
+Get-Content .env | ForEach-Object {
+    $k,$v = $_.Split('=',2)
+    if ($k -and -not $k.StartsWith('#')) { Set-Item "env:$k" $v }
+}
+```
+
+#### 5 – Create Gold tables
+
+```python
+from gold.schema import create_tables
+create_tables()          # Safe to run repeatedly (IF NOT EXISTS)
+```
+
+Or via the pipeline (tables are created automatically on first run):
+
+```python
+from gold.pipeline import run_gold_pipeline
+result = run_gold_pipeline()   # requires data/input/ to be populated
+```
+
+#### 6 – Run the full pipeline
+
+```bash
+python -c "
+from gold.pipeline import run_gold_pipeline
+r = run_gold_pipeline()
+m = r['silver_result']['silver_metadata']
+g = r['gold_load']
+print(f'Input: {m[\"input_record_count\"]}')
+print(f'Valid: {m[\"final_silver_record_count\"]}  Rejected: {m[\"total_rejected_record_count\"]}')
+print(f'Gold valid inserted: {g[\"valid_inserted\"]}  rejected: {g[\"rejected_inserted\"]}')
+"
+```
+
+#### 7 – Run Gold tests (no MySQL required)
+
+The tests use SQLite in-memory and do not need any server or credentials:
+
+```bash
+python test_gold_loader.py
+# or
+python -m pytest test_gold_loader.py -v
+```
+
+### Gold tables
+
+| Table | Content |
+|---|---|
+| `gold_valid_policies` | Clean, normalized, validated, deduplicated policy records from Silver `silver_data`. |
+| `gold_rejected_records` | Invalid and duplicate records from Silver `rejected_data`, with full rejection audit columns. |
+| `gold_batch_log` | One row per Silver pipeline batch: processing counts, quality metrics, file hash, S3 status. |
+
+### Duplicate prevention
+
+`gold_valid_policies` has a `UNIQUE KEY (source_file, csv_line, batch_id)`.
+This key is the immutable physical lineage triple that identifies every row in
+the original source CSV.  Its properties are:
+
+- **Idempotent batch replay** — re-loading the same batch skips rows whose
+  `(source_file, csv_line, batch_id)` already exists, so the pipeline can be
+  replayed without double-counting.
+- **Conflicting duplicates preserved** — Silver deliberately retains records
+  that share a `policy_id` but differ in payload (e.g. the same policy number
+  appearing in both the England and Scotland files).  Because the UNIQUE key
+  is on lineage rather than `policy_id`, both rows are stored in Gold and both
+  are available for analytics.
+
+The old `(policy_id, batch_id)` key would have silently dropped one of those
+conflicting rows on the second load, losing valid data.
+
+### Integration function signatures
+
+```python
+# Full end-to-end pipeline (Bronze → Silver → Gold)
+from gold.pipeline import run_gold_pipeline
+result = run_gold_pipeline(input_dir="data/input")
+result["gold_load"]["valid_inserted"]    # int
+result["gold_load"]["rejected_inserted"] # int
+
+# Load an already-computed Silver result into Gold
+from gold.pipeline import run_gold_from_silver_result
+gold_load = run_gold_from_silver_result(silver_result)
+
+# Create tables
+from gold.schema import create_tables
+create_tables()
+
+# Analytics (all return list[dict] or dict, Streamlit-ready)
+from gold.analytics import (
+    policy_counts_by_type,       # list[dict]: policy_type, policy_count, pct_of_total
+    premium_summary_by_region,   # list[dict]: source_region, total_premium, avg_premium, …
+    overall_premium_summary,     # dict: total_policies, total_premium, avg_premium, …
+    rejection_reason_distribution, # list[dict]: rejection_reason, record_count, pct_of_rejected
+    data_quality_pass_rate,      # dict: total_input, total_valid, pass_rate_pct, …
+    batch_processing_log,        # list[dict]: batch_id, source_region, counts, …
+    policy_type_premium_breakdown, # list[dict]: policy_type × region cross-tab
+    regional_policy_summary,     # list[dict]: per-region quality + premium KPIs
+)
+
+# Reporting (pre-assembled dicts for Streamlit widgets)
+from gold.reporting import (
+    get_dashboard_summary,  # all KPIs + chart data for the top-level dashboard
+    get_regional_report,    # per-region summary with policy_type breakdown
+    get_rejection_report,   # rejection reason distribution + totals
+    get_batch_report,       # recent batch history
+    get_full_report,        # all of the above in one call
+)
+
+summary = get_dashboard_summary()
+# summary["total_valid_policies"]   int
+# summary["pass_rate_pct"]          float
+# summary["total_premium"]          float
+# summary["policy_counts_by_type"]  list[dict]  → st.dataframe(pd.DataFrame(...))
+# summary["premium_by_region"]      list[dict]  → st.bar_chart(...)
+# summary["rejection_distribution"] list[dict]  → st.bar_chart(...)
+
+# Reconciliation
+from gold.reconciliation import reconcile_gold_load
+report = reconcile_gold_load()
+# report["status"]          "PASS" or "FAIL"
+# report["discrepancies"]   list[str]  – empty on PASS
+# report["counts"]          dict       – raw row counts for debugging
 ```
 
 ---
