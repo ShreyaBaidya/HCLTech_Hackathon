@@ -1,0 +1,77 @@
+{
+  "_comment": "Silver-layer business-rule validation rules for PolicyFlow. Only rules supported by repository evidence are enabled by default. Rules whose evidence is incomplete ship disabled with an explicit 'assumption' note; enable them only after confirming against the real regional data. See docs/config/validation_rules.md.",
+  "required_fields": [
+    "policy_id",
+    "customer_name",
+    "policy_type",
+    "premium_amount",
+    "start_date"
+  ],
+  "optional_fields": ["customer_id", "city"],
+  "assumptions": {
+    "customer_id_optional": "The Wales regional file has no CustomerID column (documented in test_pipeline.py and handled by schema_mapping.py with an empty-string fill). Making customer_id mandatory would quarantine every valid Wales record, so it is optional.",
+    "city_optional": "The Wales regional file has no City column; city is therefore optional.",
+    "policy_id_uniqueness": "policy_id uniqueness is not enforced as a validation rejection. Duplicate policy_id values are handled by the deduplication stage, which retains the earliest record deterministically and preserves every removed record in duplicate_data."
+  },
+  "numeric_checks": {
+    "premium_amount": {
+      "enabled": true,
+      "min_exclusive": 0,
+      "_comment": "Evidence: anomaly_detection._parse_premium treats zero, negative and unparseable premiums as invalid/missing values, so the Silver layer enforces a strictly positive numeric premium."
+    }
+  },
+  "date_checks": {
+    "start_date": {
+      "enabled": true,
+      "reject_future_dates": false,
+      "_comment": "Date validity is enforced (the value must parse under one of the configured regional formats). Rejecting future-dated policies is not evidenced by any project document, so it ships disabled."
+    }
+  },
+  "categorical_checks": {
+    "policy_type": {
+      "enabled": false,
+      "case_insensitive": true,
+      "allowed_values": ["Life", "Motor", "Health", "Home", "Travel", "Property", "Boat"],
+      "assumption": "The real regional CSVs are not available in this environment. The allowed_values list contains only policy types evidenced in repository tests. Enable this rule only after confirming the real policy_type domain against data/input/."
+    }
+  },
+  "format_checks": {
+    "policy_id": {
+      "enabled": false,
+      "pattern": "^P[0-9]+$",
+      "assumption": "Observed policy IDs (P1001, P2001, P3001) match this pattern, but only three samples are evidenced. Enable only after confirming the real identifier domain."
+    }
+  },
+  "logical_rules": [],
+  "logical_rules_note": "No cross-field rule is currently supported by schema evidence: the canonical schema has a single date field (start_date) and no numeric field pair with a documented relationship. Add a rule of type 'cross_field_compare' here once the business confirms one; the validation engine evaluates any such rule automatically when both referenced fields exist and both values are present.",
+  "reason_labels": {
+    "_comment": "Benchmark-compatible human-readable rejection reasons mapped from machine-readable reason codes. Presentation only: production logic never reads Expected_Results.csv.",
+    "REQUIRED_FIELD_MISSING:policy_id": "Missing policy ID",
+    "REQUIRED_FIELD_MISSING:customer_name": "Missing customer name",
+    "REQUIRED_FIELD_MISSING:policy_type": "Missing policy type",
+    "REQUIRED_FIELD_MISSING:premium_amount": "Missing premium",
+    "REQUIRED_FIELD_MISSING:start_date": "Missing start date",
+    "VALUE_NOT_NUMERIC:premium_amount": "Non-numeric premium",
+    "VALUE_OUT_OF_RANGE:premium_amount": "Premium must be positive",
+    "DATE_INVALID:start_date": "Invalid start date",
+    "DATE_IN_FUTURE:start_date": "Invalid start date",
+    "CATEGORY_NOT_ALLOWED:policy_type": "Invalid policy type",
+    "FORMAT_INVALID:policy_id": "Invalid policy ID",
+    "LOGICAL_RULE_VIOLATION": "Business rule violation"
+  },
+  "reason_precedence": [
+    "Duplicate policy ID",
+    "Missing policy ID",
+    "Missing customer name",
+    "Missing policy type",
+    "Missing premium",
+    "Missing start date",
+    "Invalid start date",
+    "Non-numeric premium",
+    "Premium must be positive",
+    "Invalid policy type",
+    "Invalid policy ID",
+    "Business rule violation"
+  ],
+  "reason_precedence_note": "Order in which benchmark labels are chosen when a record carries several reason codes; used only to select the primary reported reason for consolidated rejection outputs."
+}

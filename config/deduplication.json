@@ -1,0 +1,18 @@
+{
+  "_comment": "Silver-layer deduplication settings for PolicyFlow. The business key is policy_id (described in config/column_mapping.json as the unique identifier for the insurance policy). Customer name is deliberately NOT part of the key: many legitimate policies can share a policyholder.",
+  "business_key": ["policy_id"],
+  "exact_match_fields": [
+    "policy_id",
+    "customer_id",
+    "customer_name",
+    "policy_type",
+    "premium_amount",
+    "start_date",
+    "city"
+  ],
+  "retention_strategy": "retain_earliest_source_record",
+  "_comment_retention": "Deterministic strategy: records are ordered by their original source position (source_file, then numeric csv_line, then batch_id as a final tie-break) and the earliest record per business key is retained. Only full-payload duplicates of the retained record are rejected; later records sharing the business key but differing in payload are retained in the Silver output and reported in duplicate_data as 'conflicting' audit entries so legitimate policies are never deleted.",
+  "reject_conflicting_duplicates": false,
+  "duplicate_reason_label": "Duplicate policy ID",
+  "duplicate_reason_code": "DUPLICATE_POLICY_ID:policy_id"
+}

@@ -1,0 +1,31 @@
+{
+  "_comment": "Silver-layer normalization settings for PolicyFlow. Every value here is configurable and documented in docs/config/validation_rules.md and the README Silver Layer section. Tokens, premium formats and date formats mirror the value characteristics documented in test_pipeline.py for the real regional CSVs.",
+  "missing_tokens": ["", "n/a", "na", "nan", "null", "none", "nil"],
+  "text_fields": ["policy_id", "customer_id", "customer_name", "policy_type", "city"],
+  "collapse_internal_whitespace": true,
+  "premium_amount": {
+    "currency_symbols": ["\u00a3", "$", "\u20ac"],
+    "thousands_separators": [",", "_"],
+    "keep_raw_column": true
+  },
+  "start_date": {
+    "input_formats": ["%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d %b %Y", "%d %B %Y"],
+    "output_format": "%Y-%m-%d",
+    "keep_raw_column": true,
+    "_comment_formats": "Day-first interpretation for dashed/slash dates follows the regional evidence in test_pipeline.py ('24/11/2026', '10-06-2026'). Add or reorder formats here if a new regional format appears."
+  },
+  "policy_type": {
+    "value_map": {
+      "life": "Life",
+      "motor": "Motor",
+      "health": "Health",
+      "home": "Home",
+      "travel": "Travel",
+      "property": "Property",
+      "boat": "Boat"
+    },
+    "case_insensitive": true,
+    "unmapped_value_policy": "preserve_trimmed_original",
+    "_comment_policy": "Only values evidenced in repository tests are mapped. Unknown policy types are preserved as trimmed originals and reported in the normalization report; they are never invented."
+  }
+}

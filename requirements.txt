@@ -1,0 +1,18 @@
+# PolicyFlow – Python dependencies
+# Install with: pip install -r requirements.txt
+#
+# boto3 is required for S3 upload (Bronze layer).
+# All other packages are required for core pipeline operation.
+# sentence-transformers is optional; the pipeline falls back to
+# fuzzy matching if it cannot be imported.
+
+pandas>=2.0
+numpy>=1.26
+scikit-learn>=1.3
+boto3>=1.28
+sentence-transformers>=2.2
+
+# Gold layer – MySQL connectivity
+pymysql>=1.1
+sqlalchemy>=2.0
+python-dotenv>=1.0
