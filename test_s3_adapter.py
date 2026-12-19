@@ -92,7 +92,7 @@ def _clear_aws_env() -> dict:
     saved = {}
     for key in ("AWS_S3_BUCKET", "AWS_REGION",
                 "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY",
-                "AWS_SESSION_TOKEN"):
+                "AWS_SESSION_TOKEN", "S3_ENDPOINT_URL"):
         saved[key] = os.environ.pop(key, None)
     return saved
 
@@ -158,7 +158,7 @@ def test_s03_both_vars_absent() -> None:
             result = upload_batch(batch_dir, "Scotland", "batch_xyz")
 
         expected_keys = {"s3_enabled", "s3_success", "s3_bucket",
-                         "s3_prefix", "s3_files", "s3_error"}
+                         "s3_prefix", "s3_files", "s3_error", "s3_endpoint_url"}
         _assert(expected_keys.issubset(result.keys()), "S03",
                 f"all expected keys present (got {set(result.keys())})")
         _assert(result["s3_enabled"] is False, "S03", "s3_enabled is False")
@@ -256,6 +256,8 @@ def test_s06_success_true_on_clean_upload() -> None:
         _assert(result["s3_error"]   == "",     "S06", "s3_error is empty")
         _assert(result["s3_bucket"]  == "policyflow-bronze", "S06",
                 "s3_bucket matches env var")
+        _assert(result["s3_endpoint_url"] == "", "S06",
+                "s3_endpoint_url is empty string when S3_ENDPOINT_URL not set (native AWS)")
     finally:
         _restore_aws_env(saved)
 
@@ -388,7 +390,7 @@ def test_s11_ingest_csv_metadata_has_s3_keys() -> None:
         _, metadata = ingest_csv(csv_path, "England")
 
         for key in ("s3_enabled", "s3_success", "s3_bucket",
-                    "s3_prefix", "s3_files", "s3_error"):
+                    "s3_prefix", "s3_files", "s3_error", "s3_endpoint_url"):
             _assert(key in metadata, "S11", f"metadata contains '{key}'")
 
         _assert(metadata["s3_enabled"] is False, "S11",
@@ -483,7 +485,7 @@ def test_s14_metadata_json_on_disk_has_s3_keys() -> None:
             with metadata_file.open(encoding="utf-8") as fh:
                 on_disk = json.load(fh)
             for key in ("s3_enabled", "s3_success", "s3_bucket",
-                        "s3_prefix", "s3_files", "s3_error"):
+                        "s3_prefix", "s3_files", "s3_error", "s3_endpoint_url"):
                 _assert(key in on_disk, "S14",
                         f"metadata.json contains '{key}'")
     finally:
@@ -537,6 +539,258 @@ def test_s15_pipeline_passes_with_s3_disabled() -> None:
 # Main
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# S16  S3_ENDPOINT_URL is recorded in result when set
+# ---------------------------------------------------------------------------
+
+def test_s16_endpoint_url_recorded_in_result() -> None:
+    _sep("S16  S3_ENDPOINT_URL is recorded in result dict")
+    saved = _clear_aws_env()
+    try:
+        b2_endpoint = "https://s3.us-west-004.backblazeb2.com"
+        os.environ["AWS_S3_BUCKET"]   = "policyflow-b2-bucket"
+        os.environ["AWS_REGION"]      = "us-west-004"
+        os.environ["S3_ENDPOINT_URL"] = b2_endpoint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            batch_dir   = _make_batch_dir(Path(tmp))
+            mock_client = MagicMock()
+            mock_client.upload_file.return_value = None
+            with patch("boto3.client", return_value=mock_client):
+                result = upload_batch(batch_dir, "England", "batch_b2test")
+
+        _assert(result["s3_endpoint_url"] == b2_endpoint, "S16",
+                f"s3_endpoint_url == '{b2_endpoint}' (got '{result['s3_endpoint_url']}')")
+        _assert(result["s3_success"] is True, "S16", "s3_success is True")
+    finally:
+        _restore_aws_env(saved)
+
+
+# ---------------------------------------------------------------------------
+# S17  boto3.client receives endpoint_url when S3_ENDPOINT_URL is set
+# ---------------------------------------------------------------------------
+
+def test_s17_endpoint_url_passed_to_boto3_client() -> None:
+    _sep("S17  boto3.client is called with the custom endpoint_url")
+    saved = _clear_aws_env()
+    try:
+        b2_endpoint = "https://s3.eu-central-003.backblazeb2.com"
+        os.environ["AWS_S3_BUCKET"]   = "policyflow-b2-bucket"
+        os.environ["AWS_REGION"]      = "eu-central-003"
+        os.environ["S3_ENDPOINT_URL"] = b2_endpoint
+
+        with tempfile.TemporaryDirectory() as tmp:
+            batch_dir   = _make_batch_dir(Path(tmp))
+            mock_client = MagicMock()
+            mock_client.upload_file.return_value = None
+
+            with patch("boto3.client", return_value=mock_client) as mock_boto3_client:
+                upload_batch(batch_dir, "Scotland", "batch_b2ep")
+
+        kw_endpoint = mock_boto3_client.call_args.kwargs.get("endpoint_url", "__NOT_PRESENT__")
+        _assert(
+            kw_endpoint == b2_endpoint,
+            "S17",
+            f"boto3.client called with endpoint_url='{b2_endpoint}' "
+            f"(got endpoint_url='{kw_endpoint}')",
+        )
+    finally:
+        _restore_aws_env(saved)
+
+
+# ---------------------------------------------------------------------------
+# S18  boto3.client receives endpoint_url=None when S3_ENDPOINT_URL is unset
+# ---------------------------------------------------------------------------
+
+def test_s18_no_endpoint_url_passes_none_to_boto3() -> None:
+    _sep("S18  boto3.client receives endpoint_url=None when var unset (native AWS)")
+    saved = _clear_aws_env()
+    try:
+        os.environ["AWS_S3_BUCKET"] = "policyflow-aws-bucket"
+        os.environ["AWS_REGION"]    = "eu-west-2"
+        # S3_ENDPOINT_URL deliberately not set
+
+        with tempfile.TemporaryDirectory() as tmp:
+            batch_dir   = _make_batch_dir(Path(tmp))
+            mock_client = MagicMock()
+            mock_client.upload_file.return_value = None
+
+            with patch("boto3.client", return_value=mock_client) as mock_boto3_client:
+                upload_batch(batch_dir, "Wales", "batch_awsonly")
+
+        kw_endpoint = mock_boto3_client.call_args.kwargs.get("endpoint_url", "__NOT_PRESENT__")
+        _assert(
+            kw_endpoint is None,
+            "S18",
+            f"boto3.client called with endpoint_url=None when var unset "
+            f"(got {kw_endpoint!r})",
+        )
+    finally:
+        _restore_aws_env(saved)
+
+
+# ---------------------------------------------------------------------------
+# S19  Empty / whitespace S3_ENDPOINT_URL treated as unset (native AWS)
+# ---------------------------------------------------------------------------
+
+def test_s19_empty_endpoint_url_treated_as_unset() -> None:
+    _sep("S19  Empty S3_ENDPOINT_URL is treated as unset (native AWS)")
+    saved = _clear_aws_env()
+    try:
+        os.environ["AWS_S3_BUCKET"]   = "policyflow-aws-bucket"
+        os.environ["AWS_REGION"]      = "eu-west-2"
+        os.environ["S3_ENDPOINT_URL"] = "   "   # whitespace only
+
+        with tempfile.TemporaryDirectory() as tmp:
+            batch_dir   = _make_batch_dir(Path(tmp))
+            mock_client = MagicMock()
+            mock_client.upload_file.return_value = None
+
+            with patch("boto3.client", return_value=mock_client) as mock_boto3_client:
+                result = upload_batch(batch_dir, "England", "batch_emptyep")
+
+        kw_endpoint = mock_boto3_client.call_args.kwargs.get("endpoint_url", "__NOT_PRESENT__")
+        _assert(
+            kw_endpoint is None,
+            "S19",
+            f"whitespace-only endpoint treated as None (got {kw_endpoint!r})",
+        )
+        _assert(
+            result["s3_endpoint_url"] == "",
+            "S19",
+            f"s3_endpoint_url in result is empty string (got '{result['s3_endpoint_url']}')",
+        )
+    finally:
+        _restore_aws_env(saved)
+
+
+# ---------------------------------------------------------------------------
+# S20  B2 key prefix is identical to AWS key prefix (same layout)
+# ---------------------------------------------------------------------------
+
+def test_s20_b2_key_prefix_same_as_aws() -> None:
+    _sep("S20  B2 and AWS produce identical S3 key prefixes and file keys")
+    saved = _clear_aws_env()
+    try:
+        # AWS run (no endpoint)
+        os.environ["AWS_S3_BUCKET"] = "my-bucket"
+        os.environ["AWS_REGION"]    = "eu-west-2"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            batch_dir   = _make_batch_dir(Path(tmp))
+            mock_client = MagicMock()
+            mock_client.upload_file.return_value = None
+            with patch("boto3.client", return_value=mock_client):
+                aws_result = upload_batch(batch_dir, "England", "batch_cmp123")
+
+        # B2 run (same bucket, same batch_id, different region/endpoint)
+        os.environ["S3_ENDPOINT_URL"] = "https://s3.us-west-004.backblazeb2.com"
+        os.environ["AWS_REGION"]      = "us-west-004"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            batch_dir   = _make_batch_dir(Path(tmp))
+            mock_client = MagicMock()
+            mock_client.upload_file.return_value = None
+            with patch("boto3.client", return_value=mock_client):
+                b2_result = upload_batch(batch_dir, "England", "batch_cmp123")
+
+        _assert(
+            aws_result["s3_prefix"] == b2_result["s3_prefix"],
+            "S20",
+            f"key prefix identical: '{aws_result['s3_prefix']}'",
+        )
+        _assert(
+            aws_result["s3_files"] == b2_result["s3_files"],
+            "S20",
+            "uploaded file keys are identical for AWS and B2",
+        )
+    finally:
+        _restore_aws_env(saved)
+
+
+# ---------------------------------------------------------------------------
+# S21  B2 ClientError is caught and reported cleanly
+# ---------------------------------------------------------------------------
+
+def test_s21_b2_client_error_handled() -> None:
+    _sep("S21  B2 ClientError (e.g. wrong bucket) is caught; no crash")
+    saved = _clear_aws_env()
+    try:
+        b2_ep = "https://s3.us-west-004.backblazeb2.com"
+        os.environ["AWS_S3_BUCKET"]   = "wrong-b2-bucket"
+        os.environ["AWS_REGION"]      = "us-west-004"
+        os.environ["S3_ENDPOINT_URL"] = b2_ep
+
+        from botocore.exceptions import ClientError
+        mock_client = MagicMock()
+        mock_client.upload_file.side_effect = ClientError(
+            error_response={"Error": {"Code": "NoSuchBucket",
+                                      "Message": "The specified bucket does not exist"}},
+            operation_name="PutObject",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            batch_dir = _make_batch_dir(Path(tmp))
+            with patch("boto3.client", return_value=mock_client):
+                result = upload_batch(batch_dir, "Scotland", "batch_b2err")
+
+        _assert(result["s3_success"] is False, "S21", "s3_success is False")
+        _assert(result["s3_enabled"] is True,  "S21", "s3_enabled is True")
+        _assert(result["s3_error"] != "",       "S21", "s3_error contains a message")
+        _assert(result["s3_endpoint_url"] == b2_ep, "S21",
+                "s3_endpoint_url preserved in error result")
+    finally:
+        _restore_aws_env(saved)
+
+
+# ---------------------------------------------------------------------------
+# S22  ingest_csv metadata.json preserves s3_endpoint_url for B2 upload
+# ---------------------------------------------------------------------------
+
+def test_s22_b2_endpoint_url_in_metadata_json() -> None:
+    _sep("S22  metadata.json on disk contains s3_endpoint_url for B2 upload")
+    saved = _clear_aws_env()
+    try:
+        b2_endpoint = "https://s3.us-west-004.backblazeb2.com"
+        os.environ["AWS_S3_BUCKET"]   = "policyflow-b2-bucket"
+        os.environ["AWS_REGION"]      = "us-west-004"
+        os.environ["S3_ENDPOINT_URL"] = b2_endpoint
+
+        csv_path = PROJECT_ROOT / "data" / "input" / "England_Policies.csv"
+        if not csv_path.exists():
+            print("  SKIP  S22: data/input/England_Policies.csv not present")
+            return
+
+        from bronze import ingest_csv, BRONZE_DIR
+
+        mock_client = MagicMock()
+        mock_client.upload_file.return_value = None
+
+        with patch("boto3.client", return_value=mock_client):
+            _, metadata = ingest_csv(csv_path, "England")
+
+        _assert(metadata["s3_endpoint_url"] == b2_endpoint, "S22",
+                "in-memory metadata has correct s3_endpoint_url")
+
+        batch_id      = metadata["batch_id"]
+        metadata_file = BRONZE_DIR / batch_id / "metadata.json"
+        _assert(metadata_file.exists(), "S22", "metadata.json written to disk")
+
+        if metadata_file.exists():
+            with metadata_file.open(encoding="utf-8") as fh:
+                on_disk = json.load(fh)
+            _assert(on_disk.get("s3_endpoint_url") == b2_endpoint, "S22",
+                    "on-disk metadata.json has correct s3_endpoint_url")
+            _assert(on_disk.get("s3_success") is True, "S22",
+                    "s3_success is True in on-disk metadata (mock succeeded)")
+    finally:
+        _restore_aws_env(saved)
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
 def main() -> None:
     print("=" * 60)
     print("PolicyFlow - S3 Adapter Tests")
@@ -557,6 +811,13 @@ def main() -> None:
     test_s13_ingest_csv_survives_s3_adapter_exception()
     test_s14_metadata_json_on_disk_has_s3_keys()
     test_s15_pipeline_passes_with_s3_disabled()
+    test_s16_endpoint_url_recorded_in_result()
+    test_s17_endpoint_url_passed_to_boto3_client()
+    test_s18_no_endpoint_url_passes_none_to_boto3()
+    test_s19_empty_endpoint_url_treated_as_unset()
+    test_s20_b2_key_prefix_same_as_aws()
+    test_s21_b2_client_error_handled()
+    test_s22_b2_endpoint_url_in_metadata_json()
 
     print(f"\n{'=' * 60}")
     if _failures:

@@ -75,11 +75,21 @@ pipeline continues without interruption.
 
 | Variable | Description | Example |
 |---|---|---|
-| `AWS_S3_BUCKET` | Target S3 bucket name | `policyflow-bronze-dev` |
+| `AWS_S3_BUCKET` | Target bucket name | `policyflow-bronze-dev` |
 | `AWS_REGION` | AWS region of the bucket | `eu-west-2` |
 
-Both variables must be set for S3 upload to be attempted.  If either is
+Both variables must be set for any upload to be attempted.  If either is
 absent the adapter logs a single notice and returns immediately.
+
+### Optional environment variable
+
+| Variable | Description | Example |
+|---|---|---|
+| `S3_ENDPOINT_URL` | Custom S3-compatible endpoint URL | `https://s3.us-west-004.backblazeb2.com` |
+
+Leave `S3_ENDPOINT_URL` unset for native AWS S3.  Set it to a Backblaze B2
+(or MinIO, Wasabi, etc.) endpoint to use an alternative storage backend with
+the same boto3 SDK and credential chain — no extra libraries required.
 
 ### Authentication
 
@@ -134,28 +144,113 @@ bronze/England/batch_abc123def456/England_Policies.csv
 bronze/England/batch_abc123def456/metadata.json
 ```
 
+This layout is **identical** for AWS S3 and Backblaze B2.
+
 ### Verifying an upload
 
 ```bash
+# AWS S3
 aws s3 ls s3://policyflow-bronze-dev/bronze/ --recursive
+
+# Backblaze B2 (using the AWS CLI with endpoint override)
+aws s3 ls s3://policyflow-b2-bucket/bronze/ --recursive \
+  --endpoint-url https://s3.us-west-004.backblazeb2.com
 ```
 
 ### Bucket prerequisites
 
-The S3 bucket must already exist.  The adapter **does not create AWS
-resources automatically**.  Recommended bucket settings:
+The bucket must already exist before running the pipeline.  The adapter
+**does not create buckets automatically**.  Recommended settings for both
+AWS and B2:
 
-- Versioning: enabled
-- Server-side encryption: SSE-S3 or SSE-KMS
+- Versioning: enabled (AWS) / file versions on (B2)
+- Server-side encryption: SSE-S3 or SSE-KMS (AWS); B2 encrypts at rest by default
 - Block public access: all options enabled
-- Bucket policy: restrict to the IAM role or user running the pipeline
+- Access policy: restrict to the IAM user/role or B2 application key
+
+---
+
+## Backblaze B2 integration
+
+Backblaze B2 provides an [S3-Compatible API](https://www.backblaze.com/docs/cloud-storage-s3-compatible-api).
+The adapter uses it through boto3 with no additional dependencies.
+
+### Quick-start
+
+1. **Create a B2 bucket** in the Backblaze web console.
+   Note the bucket name and the **endpoint** shown on the bucket's
+   "Endpoint" tab (format: `s3.<region>.backblazeb2.com`).
+
+2. **Create an application key** with `readFiles` and `writeFiles`
+   permissions scoped to that bucket.
+   Note the **keyID** (plays the role of `AWS_ACCESS_KEY_ID`) and the
+   **applicationKey** (plays the role of `AWS_SECRET_ACCESS_KEY`).
+
+3. **Set environment variables**:
+
+```bash
+export AWS_S3_BUCKET=your-b2-bucket-name
+export AWS_REGION=us-west-004          # the B2 region from the endpoint
+export S3_ENDPOINT_URL=https://s3.us-west-004.backblazeb2.com
+export AWS_ACCESS_KEY_ID=your_b2_keyID
+export AWS_SECRET_ACCESS_KEY=your_b2_applicationKey
+```
+
+On Windows (PowerShell):
+
+```powershell
+$env:AWS_S3_BUCKET       = "your-b2-bucket-name"
+$env:AWS_REGION          = "us-west-004"
+$env:S3_ENDPOINT_URL     = "https://s3.us-west-004.backblazeb2.com"
+$env:AWS_ACCESS_KEY_ID   = "your_b2_keyID"
+$env:AWS_SECRET_ACCESS_KEY = "your_b2_applicationKey"
+```
+
+4. **Run the pipeline normally** — no code changes are needed:
+
+```bash
+python test_pipeline.py
+```
+
+### B2 endpoint format
+
+| B2 region | Endpoint URL |
+|---|---|
+| us-west-004 | `https://s3.us-west-004.backblazeb2.com` |
+| eu-central-003 | `https://s3.eu-central-003.backblazeb2.com` |
+| us-east-005 | `https://s3.us-east-005.backblazeb2.com` |
+
+Find the correct endpoint for your bucket under **Buckets → (your bucket) →
+Endpoint** in the Backblaze web console.
+
+### What is stored in metadata.json
+
+When B2 is configured the `metadata.json` written alongside each archived
+batch includes:
+
+```json
+{
+  "s3_enabled":      true,
+  "s3_success":      true,
+  "s3_bucket":       "your-b2-bucket-name",
+  "s3_prefix":       "bronze/England/batch_abc123/",
+  "s3_files":        ["bronze/England/batch_abc123/England_Policies.csv",
+                      "bronze/England/batch_abc123/metadata.json"],
+  "s3_error":        "",
+  "s3_endpoint_url": "https://s3.us-west-004.backblazeb2.com"
+}
+```
+
+`s3_endpoint_url` is `""` for native AWS and the full B2 endpoint URL when
+B2 is configured — downstream teammates can use this to identify where each
+batch was archived.
 
 ---
 
 ## Running tests without AWS credentials
 
 The S3 adapter tests use `unittest.mock` to intercept all boto3 calls.
-No real AWS credentials or network access are required:
+No real AWS or B2 credentials or network access are required:
 
 ```bash
 python test_s3_adapter.py
@@ -169,8 +264,9 @@ python test_s3_adapter.py
 # Bronze ingestion
 from bronze import ingest_csv
 df, metadata = ingest_csv(file_path, region)
-# metadata now includes s3_enabled, s3_success, s3_bucket,
-# s3_prefix, s3_files, s3_error keys.
+# metadata keys include:
+#   s3_enabled, s3_success, s3_bucket, s3_prefix,
+#   s3_files, s3_error, s3_endpoint_url
 
 # Schema mapping
 from schema_mapping import map_schema
@@ -180,9 +276,11 @@ mapped_df, report = map_schema(df, metadata, use_semantic=True)
 from anomaly_detection import detect_anomalies
 enriched_df = detect_anomalies(mapped_df, contamination=0.05)
 
-# S3 upload (called automatically by ingest_csv; also available standalone)
+# S3 / B2 upload (called automatically by ingest_csv; also available standalone)
 from s3_adapter import upload_batch
 result = upload_batch(batch_dir, source_region, batch_id)
+# result keys: s3_enabled, s3_success, s3_bucket, s3_prefix,
+#              s3_files, s3_error, s3_endpoint_url
 ```
 
 ---
@@ -191,5 +289,7 @@ result = upload_batch(batch_dir, source_region, batch_id)
 
 - Credentials must never appear in source code, committed files, or logs.
 - `.env` files and `aws_credentials` are listed in `.gitignore`.
+- The `s3_adapter.py` log lines show bucket names and object keys but
+  never access keys, secret keys, or session tokens.
 - The `data/` directory is fully git-ignored; raw datasets and generated
   outputs are never committed.
